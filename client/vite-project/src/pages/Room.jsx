@@ -11,8 +11,14 @@ import Chat from "../components/Chat.jsx";
 export default function Room() {
   const { meetingId } = useParams();
   const [searchParams] = useSearchParams();
-  const name = searchParams.get("name") || "Guest";
+  const urlName = searchParams.get("name") || "";
   const navigate = useNavigate();
+
+  // If URL has ?name= (from Create Room), join immediately.
+  // Otherwise show a clean name prompt before connecting.
+  const [name, setName] = useState(urlName);
+  const [hasJoined, setHasJoined] = useState(Boolean(urlName));
+  const [nameInput, setNameInput] = useState("");
 
   // UI state
   const [status, setStatus] = useState("connecting"); // connecting | connected | full | ended | error
@@ -50,25 +56,21 @@ export default function Room() {
     isInitiatorRef.current = false;
   }, []);
 
-  // Create peer connection + attach local tracks + wire events
   const createPeer = useCallback(() => {
     const peer = new RTCPeerConnection(ICE_SERVERS);
     peerRef.current = peer;
 
-    // Send our local tracks to the remote
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((track) => {
         peer.addTrack(track, localStreamRef.current);
       });
     }
 
-    // When remote sends tracks, show them
     peer.ontrack = (event) => {
       const [stream] = event.streams;
       setRemoteStream(stream);
     };
 
-    // Forward ICE candidates via signaling server
     peer.onicecandidate = (event) => {
       if (event.candidate) {
         socket.emit("ice-candidate", {
@@ -78,7 +80,6 @@ export default function Room() {
       }
     };
 
-    // Handle connection failures
     peer.onconnectionstatechange = () => {
       if (
         peer.connectionState === "failed" ||
@@ -91,8 +92,10 @@ export default function Room() {
     return peer;
   }, [meetingId]);
 
-  // Main effect — runs once when room mounts
   useEffect(() => {
+    // Don't connect until the user has confirmed a name
+    if (!hasJoined || !name.trim()) return;
+
     let mounted = true;
 
     async function init() {
@@ -104,7 +107,7 @@ export default function Room() {
           setStatus("ended");
           return;
         }
-        setIsHost(meeting.hostName === name);
+        setIsHost(meeting.hostName === name.trim());
 
         // 2. Get local media
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -119,7 +122,7 @@ export default function Room() {
         setLocalStream(stream);
 
         // 3. Register participant in DB
-        await api.joinMeeting(meetingId, name);
+        await api.joinMeeting(meetingId, name.trim());
 
         // 4. Load chat history
         const history = await api.getMessages(meetingId);
@@ -127,7 +130,7 @@ export default function Room() {
 
         // 5. Connect socket + join room
         socket.connect();
-        socket.emit("join-room", { meetingId, name });
+        socket.emit("join-room", { meetingId, name: name.trim() });
       } catch (err) {
         console.error(err);
         if (!mounted) return;
@@ -145,13 +148,11 @@ export default function Room() {
     // --- Socket event handlers ---
     const onRoomJoined = ({ participants }) => {
       setStatus("connected");
-      // If someone is already here, we are the initiator (we send the offer)
       const others = participants.filter((p) => p.socketId !== socket.id);
       if (others.length > 0) {
         remoteSocketIdRef.current = others[0].socketId;
         isInitiatorRef.current = true;
         createPeer();
-        // Create offer
         peerRef.current
           .createOffer()
           .then((offer) => peerRef.current.setLocalDescription(offer))
@@ -167,7 +168,6 @@ export default function Room() {
 
     const onPeerJoined = ({ socketId }) => {
       remoteSocketIdRef.current = socketId;
-      // Existing peer waits for offer — just create peer
       if (!peerRef.current) {
         createPeer();
       }
@@ -176,7 +176,9 @@ export default function Room() {
     const onOffer = async ({ offer }) => {
       try {
         if (!peerRef.current) createPeer();
-        await peerRef.current.setRemoteDescription(new RTCSessionDescription(offer));
+        await peerRef.current.setRemoteDescription(
+          new RTCSessionDescription(offer)
+        );
         const answer = await peerRef.current.createAnswer();
         await peerRef.current.setLocalDescription(answer);
         socket.emit("answer", { meetingId, answer });
@@ -188,7 +190,9 @@ export default function Room() {
     const onAnswer = async ({ answer }) => {
       try {
         if (!peerRef.current) return;
-        await peerRef.current.setRemoteDescription(new RTCSessionDescription(answer));
+        await peerRef.current.setRemoteDescription(
+          new RTCSessionDescription(answer)
+        );
       } catch (e) {
         console.error("Handle answer error:", e);
       }
@@ -204,7 +208,6 @@ export default function Room() {
     };
 
     const onPeerLeft = () => {
-      // Remote disconnected — clear remote stream + close peer
       setRemoteStream(null);
       if (peerRef.current) {
         peerRef.current.close();
@@ -256,7 +259,7 @@ export default function Room() {
       socket.off("chat-message", onChat);
       cleanup();
     };
-  }, [meetingId, name, createPeer, cleanup]);
+  }, [meetingId, name, hasJoined, createPeer, cleanup]);
 
   // --- Controls ---
   function toggleMic() {
@@ -297,14 +300,53 @@ export default function Room() {
   }
 
   function copyLink() {
-    const url = `${window.location.origin}/room/${meetingId}?name=`;
+    // Clean invite link — no ?name= so the guest is asked for their name
+    const url = `${window.location.origin}/room/${meetingId}`;
     navigator.clipboard.writeText(url).then(() => {
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     });
   }
 
-  // --- Render ---
+  // --- Render: Name prompt if no name yet ---
+  if (!hasJoined) {
+    return (
+      <div className="room-message">
+        <h2>Join Meeting</h2>
+        <p>
+          Enter your name to join room <strong>{meetingId}</strong>
+        </p>
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!nameInput.trim()) return;
+            setName(nameInput.trim());
+            setHasJoined(true);
+          }}
+          style={{ display: "flex", flexDirection: "column", gap: 12 }}
+        >
+          <input
+            type="text"
+            placeholder="Your name"
+            value={nameInput}
+            onChange={(e) => setNameInput(e.target.value)}
+            maxLength={50}
+            autoFocus
+            style={{
+              padding: "12px 14px",
+              borderRadius: 8,
+              border: "1px solid #e2e8f0",
+              fontSize: 15,
+            }}
+          />
+          <button type="submit" disabled={!nameInput.trim()}>
+            Join Call
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   if (status === "ended") {
     return (
       <div className="room-message">
@@ -327,7 +369,9 @@ export default function Room() {
   return (
     <div className="room">
       <header className="room-header">
-        <span>Meeting: <strong>{meetingId}</strong></span>
+        <span>
+          Meeting: <strong>{meetingId}</strong>
+        </span>
         <button onClick={copyLink} className="copy-btn">
           {copied ? "✅ Copied!" : "🔗 Copy Invite Link"}
         </button>
@@ -345,7 +389,11 @@ export default function Room() {
             </div>
           )}
           {localStream && (
-            <VideoPlayer stream={localStream} muted label={`You (${name})`} />
+            <VideoPlayer
+              stream={localStream}
+              muted
+              label={`You (${name})`}
+            />
           )}
         </div>
 
