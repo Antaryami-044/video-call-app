@@ -62,7 +62,22 @@ export default function Room() {
 
     if (localStreamRef.current) {
       localStreamRef.current.getTracks().forEach((track) => {
-        peer.addTrack(track, localStreamRef.current);
+        const sender = peer.addTrack(track, localStreamRef.current);
+
+        // Tune video sender: cap bitrate + favor frame rate over resolution
+        if (track.kind === "video") {
+          try {
+            const params = sender.getParameters();
+            if (!params.encodings || params.encodings.length === 0) {
+              params.encodings = [{}];
+            }
+            params.encodings[0].maxBitrate = 1200000; // ~1.2 Mbps for 720p
+            params.degradationPreference = "maintain-framerate";
+            sender.setParameters(params).catch(() => {});
+          } catch (e) {
+            console.warn("Could not set video params:", e);
+          }
+        }
       });
     }
 
@@ -109,15 +124,29 @@ export default function Room() {
         }
         setIsHost(meeting.hostName === name.trim());
 
-        // 2. Get local media
+        // 2. Get local media (720p @ 24fps, echo cancellation)
         const stream = await navigator.mediaDevices.getUserMedia({
-          video: true,
-          audio: true,
+          video: {
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 24, max: 30 },
+          },
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+          },
         });
         if (!mounted) {
           stream.getTracks().forEach((t) => t.stop());
           return;
         }
+
+        // Optimize video track for motion (smoother movement)
+        const videoTrack = stream.getVideoTracks()[0];
+        if (videoTrack) {
+          videoTrack.contentHint = "motion";
+        }
+
         localStreamRef.current = stream;
         setLocalStream(stream);
 

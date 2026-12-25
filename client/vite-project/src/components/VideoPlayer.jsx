@@ -1,12 +1,13 @@
-// src/components/VideoPlayer.jsx
 import { useEffect, useRef } from "react";
 
 export default function VideoPlayer({ stream, muted = false, label }) {
   const videoRef = useRef(null);
 
   useEffect(() => {
-    if (videoRef.current && stream) {
-      videoRef.current.srcObject = stream;
+    const video = videoRef.current;
+    if (video && stream) {
+      video.srcObject = stream;
+      video.play().catch(() => {});
     }
   }, [stream]);
 
